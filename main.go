@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"runtime/debug"
@@ -148,7 +149,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "sse", "":
-		addr := fmt.Sprintf(":%d", mcpPort)
+		addr := listenAddr(os.Getenv("AH_MCP_HOST"), mcpPort)
 		baseURL := envOr("AH_MCP_BASE_URL", fmt.Sprintf("http://localhost:%d", mcpPort))
 		mcpToken := os.Getenv("AH_MCP_TOKEN")
 		requireToken(mcpToken)
@@ -165,7 +166,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "streamable-http":
-		addr := fmt.Sprintf(":%d", mcpPort)
+		addr := listenAddr(os.Getenv("AH_MCP_HOST"), mcpPort)
 		baseURL := envOr("AH_MCP_BASE_URL", fmt.Sprintf("http://localhost:%d", mcpPort))
 		mcpToken := os.Getenv("AH_MCP_TOKEN")
 		requireToken(mcpToken)
@@ -304,6 +305,12 @@ func tokenMatches(r *http.Request, token string, allowQuery bool) bool {
 		return true
 	}
 	return allowQuery && subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(token)) == 1
+}
+
+// listenAddr is the HTTP listen address. An empty host listens on all interfaces;
+// behind a reverse proxy set AH_MCP_HOST=127.0.0.1.
+func listenAddr(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // requireToken stops an HTTP transport without AH_MCP_TOKEN: the server can read and edit the AH

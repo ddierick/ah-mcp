@@ -46,3 +46,11 @@ func TestTokenMatchesEmptyToken(t *testing.T) {
 		t.Error("an empty server token must never match")
 	}
 }
+
+func TestListenAddr(t *testing.T) {
+	for host, want := range map[string]string{"": ":3000", "127.0.0.1": "127.0.0.1:3000", "::1": "[::1]:3000"} {
+		if got := listenAddr(host, 3000); got != want {
+			t.Errorf("host %q: got %q, want %q", host, got, want)
+		}
+	}
+}
