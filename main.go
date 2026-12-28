@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"runtime/debug"
@@ -14,6 +17,8 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/mrserzhan/ah-mcp/groceries"
+	"github.com/mrserzhan/ah-mcp/skillsext"
 	"github.com/mrserzhan/ah-mcp/tools"
 )
 
@@ -72,10 +77,25 @@ func main() {
 	}
 
 	// Build MCP server.
+	// Groceries memory: on only when GROCERIES_DB is set. A relative path resolves against the binary dir.
+	var store *groceries.Store
+	opts := []server.ServerOption{server.WithLogging()}
+	if p := os.Getenv("GROCERIES_DB"); p != "" {
+		p = resolveTokensPath(p, executableDir())
+		var err error
+		if store, err = groceries.Open(context.Background(), p, os.Getenv("GROCERIES_LOGS")); err != nil {
+			fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Groceries off: %v\n", err)
+			store = nil
+		} else {
+			fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Groceries: %s\n", p)
+			opts = append(opts, server.WithInstructions(tools.GroceriesInstructions))
+		}
+	}
+
 	s := server.NewMCPServer(
 		"Albert Heijn",
 		version,
-		server.WithLogging(),
+		opts...,
 	)
 
 	// Build dependency bundle.
@@ -111,6 +131,25 @@ func main() {
 	tools.RegisterBasketTools(s, deps)
 	tools.RegisterMemberTools(s, deps)
 	tools.RegisterInfoTool(s, deps)
+	skills := &skillsext.Registry{}
+	if store != nil {
+		prompt := os.Getenv("GROCERIES_PROMPT_PATH")
+		if prompt != "" {
+			prompt = resolveTokensPath(prompt, executableDir())
+		}
+		tools.RegisterGroceriesTools(s, store, prompt)
+		// The Skills extension needs skills/list and skills/get, which only the
+		// stdio and streamable-http wrappers below answer.
+		if prompt != "" && *transport != "sse" && *transport != "" {
+			if err := skills.Add("groceries", tools.GroceriesSkill(prompt)); err != nil {
+				fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Groceries skill off: %v\n", err)
+			}
+		}
+	}
+	if skills.Len() > 0 {
+		skills.Capability()(s)
+		skills.RegisterResources(s)
+	}
 
 	ctx := context.Background()
 	appieVer := appieVersion()
@@ -119,14 +158,19 @@ func main() {
 	case "stdio":
 		fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Starting in stdio mode (version: %s, appie-go: %s)\n", version, appieVer)
 		stdioSrv := server.NewStdioServer(s)
-		if err := stdioSrv.Listen(ctx, os.Stdin, os.Stdout); err != nil {
+		in, out := io.Reader(os.Stdin), io.Writer(os.Stdout)
+		if skills.Len() > 0 {
+			in, out = skills.Stdio(in, out)
+		}
+		if err := stdioSrv.Listen(ctx, in, out); err != nil {
 			fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] stdio server error: %v\n", err)
 			os.Exit(1)
 		}
 	case "sse", "":
-		addr := fmt.Sprintf(":%d", mcpPort)
+		addr := listenAddr(os.Getenv("AH_MCP_HOST"), mcpPort)
 		baseURL := envOr("AH_MCP_BASE_URL", fmt.Sprintf("http://localhost:%d", mcpPort))
 		mcpToken := os.Getenv("AH_MCP_TOKEN")
+		requireToken(mcpToken)
 		fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Starting SSE server on %s (version: %s, appie-go: %s, base URL: %s, auth: %v)\n",
 			addr, version, appieVer, baseURL, mcpToken != "")
 		sseSrv := server.NewSSEServer(s, server.WithBaseURL(baseURL), server.WithKeepAlive(true), server.WithKeepAliveInterval(5*time.Second))
@@ -140,19 +184,17 @@ func main() {
 			os.Exit(1)
 		}
 	case "streamable-http":
-		addr := fmt.Sprintf(":%d", mcpPort)
+		addr := listenAddr(os.Getenv("AH_MCP_HOST"), mcpPort)
 		baseURL := envOr("AH_MCP_BASE_URL", fmt.Sprintf("http://localhost:%d", mcpPort))
 		mcpToken := os.Getenv("AH_MCP_TOKEN")
+		requireToken(mcpToken)
 		fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Starting Streamable HTTP server on %s (version: %s, appie-go: %s, base URL: %s, auth: %v)\n",
 			addr, version, appieVer, baseURL, mcpToken != "")
 		httpSrv := server.NewStreamableHTTPServer(s,
 			server.WithEndpointPath("/mcp"),
 			server.WithHeartbeatInterval(5*time.Second),
 		)
-		var handler http.Handler = httpSrv
-		if mcpToken != "" {
-			handler = simpleAuthMiddleware(mcpToken, httpSrv)
-		}
+		handler := streamableHandler(mcpToken, skills, httpSrv)
 		httpServer := &http.Server{Addr: addr, Handler: handler}
 		if err := httpServer.ListenAndServe(); err != nil {
 			fmt.Fprintf(os.Stderr, "[Albert Heijn MCP] Streamable HTTP server error: %v\n", err)
@@ -198,15 +240,8 @@ func ensureTokenDir(tokensPath string) error {
 func tokenAuthMiddleware(token string, next http.Handler) http.Handler {
 	var sessions sync.Map // sessionId string -> struct{}
 
-	isAuthed := func(r *http.Request) bool {
-		if r.Header.Get("Authorization") == "Bearer "+token {
-			return true
-		}
-		if r.URL.Query().Get("token") == token {
-			return true
-		}
-		return false
-	}
+	allowQuery := os.Getenv("AH_MCP_ALLOW_QUERY_TOKEN") == "true"
+	isAuthed := func(r *http.Request) bool { return tokenMatches(r, token, allowQuery) }
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// /message: allow if sessionId was established by an authenticated SSE connection.
@@ -264,15 +299,52 @@ func (sc *sessionCapture) Flush() {
 // simpleAuthMiddleware checks every request for a bearer token or ?token= query param.
 // Used for streamable-http where each request is independent (no session tracking needed).
 func simpleAuthMiddleware(token string, next http.Handler) http.Handler {
+	allowQuery := os.Getenv("AH_MCP_ALLOW_QUERY_TOKEN") == "true"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "Bearer "+token {
-			next.ServeHTTP(w, r)
+		if !tokenMatches(r, token, allowQuery) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if r.URL.Query().Get("token") == token {
-			next.ServeHTTP(w, r)
-			return
-		}
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		next.ServeHTTP(w, r)
 	})
+}
+
+// tokenMatches checks the bearer token in constant time. A ?token= query parameter is accepted
+// only when allowQuery is set: URLs end up in logs and proxies.
+func tokenMatches(r *http.Request, token string, allowQuery bool) bool {
+	if token == "" {
+		return false
+	}
+	if got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok &&
+		subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1 {
+		return true
+	}
+	return allowQuery && subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(token)) == 1
+}
+
+// streamableHandler puts the skills methods behind the bearer check: skills/get returns
+// the private grocery guide.
+func streamableHandler(token string, skills *skillsext.Registry, next http.Handler) http.Handler {
+	if skills.Len() > 0 {
+		next = skills.HTTP(next)
+	}
+	if token != "" {
+		next = simpleAuthMiddleware(token, next)
+	}
+	return next
+}
+
+// listenAddr is the HTTP listen address. An empty host listens on all interfaces;
+// behind a reverse proxy set AH_MCP_HOST=127.0.0.1.
+func listenAddr(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// requireToken stops an HTTP transport without AH_MCP_TOKEN: the server can read and edit the AH
+// account and the grocery memory. AH_MCP_ALLOW_NO_AUTH=true allows it (local testing only).
+func requireToken(token string) {
+	if token == "" && os.Getenv("AH_MCP_ALLOW_NO_AUTH") != "true" {
+		fmt.Fprintln(os.Stderr, "[Albert Heijn MCP] AH_MCP_TOKEN is not set: refusing to serve HTTP without auth (set AH_MCP_ALLOW_NO_AUTH=true for local testing)")
+		os.Exit(1)
+	}
 }

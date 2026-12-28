@@ -86,10 +86,16 @@ Requires Go 1.23+.
 | `AH_CALLBACK_HOST` | `http://localhost:9876` | Base URL for the OAuth proxy. Users open this URL in their browser during login. Override to your server's public URL for remote deployments. |
 | `AH_CALLBACK_PORT` | `9876` | Port the temporary OAuth reverse-proxy server listens on. |
 | `AH_MCP_PORT` | `3000` | Port for the MCP HTTP server (`--transport sse` or `--transport streamable-http`). |
+| `AH_MCP_HOST` | *(unset)* | Address the MCP HTTP server binds to. Unset listens on all interfaces; set `127.0.0.1` behind a reverse proxy on the same machine. |
 | `AH_MCP_BASE_URL` | `http://localhost:3000` | Public base URL advertised to MCP clients. **Must be set for remote deployments** — otherwise clients receive a `localhost` URL they cannot reach. Example: `https://myserver.example.com` |
 | `AH_TOKENS_PATH` | `~/.config/ah-mcp/tokens.json` | Override the XDG token storage path. Directory is created automatically (mode `0700`). File is written with mode `0600`. |
 | `AH_REMOTE` | `false` | Set to `true` to enable remote mode (same as `--remote` flag). Disables automatic browser opening on login. |
-| `AH_MCP_TOKEN` | *(unset)* | Secret token required to access the SSE server. When set, all requests must supply it via `Authorization: Bearer <token>` header or `?token=<token>` query parameter. Strongly recommended for public deployments. |
+| `AH_MCP_TOKEN` | *(unset)* | Secret token for the `sse` and `streamable-http` transports, sent as `Authorization: Bearer <token>`. Required: without it the server refuses to start an HTTP transport. |
+| `AH_MCP_ALLOW_QUERY_TOKEN` | `false` | Also accept the token as a `?token=` query parameter, for clients that cannot set headers. Off by default because URLs end up in logs. |
+| `AH_MCP_ALLOW_NO_AUTH` | `false` | Serve HTTP without `AH_MCP_TOKEN`. Local testing only. |
+| `GROCERIES_DB` | *(unset)* | Path to the grocery agent's sqlite database. When set, the `groceries_*` tools, the `groceries` prompt and the `groceries://` resources are on. A relative path resolves against the binary's directory. |
+| `GROCERIES_LOGS` | `<db dir>/logs` | Daily database backups (newest 8 kept). |
+| `GROCERIES_PROMPT_PATH` | *(unset)* | Markdown file with the grocery agent's instructions, served by the `groceries` prompt, the `groceries_guide` tool, `groceries://guide` and, on stdio and streamable-http, the `groceries` skill (`skill://groceries/SKILL.md`, MCP Skills extension `io.modelcontextprotocol/skills`). A file without YAML frontmatter gets a generic `name`/`description`. Read on every call. |
 
 Copy `.env.example` to `.env` and uncomment lines you want to change.
 
